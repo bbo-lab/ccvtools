@@ -66,7 +66,7 @@ class CamCommandoFormat(Format):
 
             # Check if requested index is in range
             if index >= self.header.frame_count:
-                raise IndexError("Image index %i > %i".format(index, self.header.frame_count))
+                raise IndexError(f"Image index {index} > {self.header.frame_count}")
 
             # Seek to request frame in file
             offset = self.header.header_size + self.header.frame_bytes_on_disk * index

@@ -1,4 +1,4 @@
-from construct import this, Struct, Bytes, Const, If, Int64ul, Int32ul, Float64l, Byte
+from construct import this, Struct, Bytes, Const, If, Int64ul, Int32ul, Float64l, Byte, Tell
 
 GreenbergString = Struct(
     "length" / Int32ul,  # > 1 < 1e3
@@ -22,6 +22,7 @@ CamCommandoHeader = Struct(
 
     "packed" / If(this.header_version >= 0.12, Byte),
 
+    "frame_count_offset" / Tell,
     "frame_count" / Int32ul,
 
     "sensor" / If(this.header_version >= 0.12, Struct(
