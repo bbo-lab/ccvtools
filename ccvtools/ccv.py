@@ -8,7 +8,9 @@ import random
 import string
 import mutagen
 import json
+from tqdm import tqdm
 from PIL import Image
+import warnings
 
 
 def fill(full_times_file, ccv_file, ccv_times_file):
@@ -98,11 +100,26 @@ def truncate(ccv_file, idx_range, ccv_out_file=None):
 
 
 def convert(ccv_file, video_file, idx_range, fps=25, codec="libx264", quality=10, min_contrast=0, max_contrast=None,
-            out_type=np.uint8, resize=None):
+            out_type=np.uint8, resize=None, macro_block_size=None):
     print(ccv_file)
     print(video_file)
     reader = imageio.get_reader(ccv_file)
-    writer = imageio.get_writer(video_file, fps=fps, codec=codec, quality=quality)
+    meta_data = reader.get_meta_data()
+    if meta_data['image_type'] == b'Mono8':
+        pixelformat = "gray"
+    else:
+        pixelformat = None
+        warnings.warn(f"Pixelformat not defined for {meta_data['image_type']}")
+
+    if macro_block_size is None:
+        if codec=="ffv1":
+            macro_block_size=1
+        else:
+            macro_block_size=16
+
+    writer = imageio.get_writer(video_file, fps=fps, codec=codec, quality=quality,
+                                pixelformat="gray",
+                                macro_block_size=macro_block_size)
 
     if idx_range is None:
         idx_range = range(reader.header.frame_count)
@@ -110,7 +127,7 @@ def convert(ccv_file, video_file, idx_range, fps=25, codec="libx264", quality=10
     prev_fr_idx = None
     indices = np.zeros(shape=len(idx_range), dtype=np.int64)
     timestamps = np.zeros(shape=len(idx_range), dtype=np.float64)
-    for (i, fr_idx) in enumerate(idx_range):
+    for (i, fr_idx) in enumerate(tqdm(idx_range)):
         # Set point in case iterator is not consecutive
         if prev_fr_idx is None or not fr_idx - prev_fr_idx == 1:
             im = reader.get_data(fr_idx)
