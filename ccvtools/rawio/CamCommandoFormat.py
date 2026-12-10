@@ -8,10 +8,14 @@ import numpy as np
 
 from ccvtools.rawio.utils import unpack_bits_16_10
 from ccvtools.rawio.ccv_header import CamCommandoHeader
-from construct import Int32ul, Float64l, Int64ul
 
 import logging
+import struct
+import threading
 logger = logging.getLogger(__name__)
+
+# Fields that follow the image of each frame: index (Int32ul), computer time (Float64l), camera time (Int64ul)
+FRAME_FIELDS = struct.Struct('<IdQ')
 
 class CamCommandoFormat(Format):
     """ Adds support to read ccv files with the imagio library """
@@ -40,11 +44,32 @@ class CamCommandoFormat(Format):
         return True
 
     class Reader(Format.Reader):
-        def _open(self):
+        # Frames that are requested in sequence are read ahead in blocks, each with a single large read. The blocks
+        # start at one frame and double with every sequential block up to this size (bytes); a jump to another
+        # position starts again at one frame, so that random access does not read more than it needs.
+        # Reading every frame on its own (plus small buffered reads for the fields after it) is very slow on
+        # parallel file systems. Give max_block_bytes=0 to imageio's get_reader to switch reading ahead off.
+        max_block_bytes = 64 * 2 ** 20
+
+        def _open(self, max_block_bytes=None):
             # Parse header
             self.header = CamCommandoHeader.parse_stream(self.request.get_file())
 
             self.size = (self.header.width, self.header.height)
+            if max_block_bytes is not None:
+                self.max_block_bytes = int(max_block_bytes)
+            if self.header.packed:
+                # Packed files with 10 bits per pixel
+                self._pixel_bytes = int(np.ceil(self.header.height * self.header.width
+                                                * self.header.bits_per_pixel / 8))
+            else:
+                # Unpacked files with 8 bits per pixel
+                self._pixel_bytes = int(self.header.height) * int(self.header.width)
+            self._lock = threading.Lock()
+            self._block = None  # bytearray with frames _block_start ... _block_start + _block_count - 1
+            self._block_start = 0
+            self._block_count = 0
+            self._block_frames = 1  # Number of frames that the next sequential block is made of
 
             self.meta = {
                 "size": self.size,
@@ -65,35 +90,61 @@ class CamCommandoFormat(Format):
             index = int(index)
 
             # Check if requested index is in range
-            if index >= self.header.frame_count:
-                raise IndexError(f"Image index {index} > {self.header.frame_count}")
+            if index < 0 or index >= self.header.frame_count:
+                raise IndexError(f"Image index {index} out of range (0 - {self.header.frame_count - 1})")
 
-            # Seek to request frame in file
-            offset = self.header.header_size + self.header.frame_bytes_on_disk * index
-            self._seek(offset)
-
-            # Read frame from file
             dimension = (self.header.height, self.header.width)
-            if self.header.packed:
-                # Packed files with 10 bits per pixel
-                rawdata = np.fromfile(self.request.get_file(), np.uint8,
-                                      int(np.ceil(dimension[0] * dimension[1] * self.header.bits_per_pixel / 8)))
-                frame = unpack_bits_16_10(rawdata).reshape(dimension)  # type: np.uint16
+            with self._lock:
+                if not self._block_start <= index < self._block_start + self._block_count:
+                    self._load_block(index)
+                offset = (index - self._block_start) * self.header.frame_bytes_on_disk
+                rawdata = np.frombuffer(self._block, np.uint8, self._pixel_bytes, offset)
+                if self.header.packed:
+                    # Packed files with 10 bits per pixel
+                    frame = unpack_bits_16_10(rawdata).reshape(dimension)  # type: np.uint16
+                else:
+                    # Unpacked files with 8 bits per pixel. Copy: the frame must not keep the whole block alive
+                    frame = rawdata.reshape(dimension).copy()
+                # Additional fields
+                meta = self._frame_fields(self._block, offset + self._pixel_bytes)
 
-            else:
-                # Unpacked files with 8 bits per pixel
-                frame = np.fromfile(self.request.get_file(), np.uint8, dimension[0] * dimension[1]).reshape(dimension)
+            return frame, meta
 
-            # Read in additional fields
-            index = Int32ul.parse_stream(self.request.get_file())
-            computer_time = Float64l.parse_stream(self.request.get_file())
-            cam_time = Int64ul.parse_stream(self.request.get_file())
+        def _load_block(self, index):
+            """ Reads the frame and, if frames are read in sequence, a growing number of frames after it """
+            frame_bytes = self.header.frame_bytes_on_disk
+            sequential = self._block_count > 0 and index == self._block_start + self._block_count
+            max_frames = max(1, self.max_block_bytes // frame_bytes)
+            self._block_frames = min(self._block_frames * 2, max_frames) if sequential else 1
+            count = min(self._block_frames, self.header.frame_count - index)
 
-            return frame, {"index": index,
-                           "timestamp": computer_time,
-                           "timestamp_computer": computer_time,
-                           "timestamp_cam": cam_time,
-                           }
+            self._block, self._block_count = None, 0  # Free the old block before the new one is allocated
+            block = bytearray(count * frame_bytes)
+            view = memoryview(block)
+            # Seek to requested frame in file
+            self._seek(self.header.header_size + frame_bytes * index)
+            file, read = self.request.get_file(), 0
+            while read < len(block):
+                n = file.readinto(view[read:])
+                if not n:
+                    break
+                read += n
+            # File may end early, the last frame is complete if image and additional fields are there
+            complete = read // frame_bytes
+            if read - complete * frame_bytes >= self._pixel_bytes + FRAME_FIELDS.size:
+                complete += 1
+            if complete == 0:
+                raise IOError(f"Could not read frame {index}: file ends after {read} of {frame_bytes} bytes")
+            self._block, self._block_start, self._block_count = block, index, complete
+
+        @staticmethod
+        def _frame_fields(buffer, offset=0):
+            index, computer_time, cam_time = FRAME_FIELDS.unpack_from(buffer, offset)
+            return {"index": index,
+                    "timestamp": computer_time,
+                    "timestamp_computer": computer_time,
+                    "timestamp_cam": cam_time,
+                    }
 
         def _get_meta_data(self, index):
             if index is None:
@@ -102,22 +153,22 @@ class CamCommandoFormat(Format):
             # If index comes in as an int32, offset will become 32bit which may be too small for some realistic numbers
             index = int(index)
 
-            # Move to end of frame
-            offset = self.header.header_size \
-                     + self.header.frame_bytes_on_disk * index \
-                     + self.header.height * self.header.width
-            self._seek(offset)
+            with self._lock:
+                if self._block_start <= index < self._block_start + self._block_count:
+                    return self._frame_fields(self._block, (index - self._block_start)
+                                              * self.header.frame_bytes_on_disk + self._pixel_bytes)
 
-            # Read in additional fields
-            index = Int32ul.parse_stream(self.request.get_file())
-            computer_time = Float64l.parse_stream(self.request.get_file())
-            cam_time = Int64ul.parse_stream(self.request.get_file())
+                # Move to end of frame
+                offset = self.header.header_size \
+                         + self.header.frame_bytes_on_disk * index \
+                         + self._pixel_bytes
+                self._seek(offset)
 
-            return {"index": index,
-                    "timestamp": computer_time,
-                    "timestamp_computer": computer_time,
-                    "timestamp_cam": cam_time,
-                    }
+                # Read in additional fields
+                return self._frame_fields(self.request.get_file().read(FRAME_FIELDS.size))
+
+        def _close(self):
+            self._block, self._block_count = None, 0
 
         def _seek(self, offset: int):
             try:
