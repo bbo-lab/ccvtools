@@ -73,6 +73,27 @@ codec `ffv1` in a Matroska file, a ccv file with 8 bit per pixel, all frames, an
 and resize. Images with 10 bit per pixel are scaled from the range `min_contrast` ... `max_contrast` to 8 bit;
 give `max_contrast=1023` (`--maxcontrast 1023`) to use their full range.
 
+#### Verification
+`verify` (`--verify` on the command line) checks after the conversion that the video reproduces the ccv file
+bit-identically. For this, the ccv file is rebuilt from the video alone and compared with the original: the header,
+and for each frame the image and the per-frame fields. It is off by default.
+
+- `verify="quick"`: header and the first 500 frames,
+- `verify="full"`: header and all frames of the video,
+- `verify="regenerate"`: as `"full"`, and the rebuilt ccv file is written next to the video as
+  `[video name].regenerated.ccv` for an independent comparison with the original, e.g. by checksum. It needs as much
+  space as the ccv file and a conversion of all frames.
+
+```
+conversion.convert("video.ccv", "video.mkv", codec="ffv1", verify="full")
+python -m ccvtools -a convert --codec ffv1 --verify full video.ccv
+```
+A difference raises `conversion.VerificationError`. The check is refused before the conversion if the images are
+changed (more than 8 bit per pixel, contrast, resize). `"full"` and `"regenerate"` print the MD5 checksum of the
+rebuilt ccv file if the video holds all frames. An existing video is checked with
+`conversion.verify_conversion("video.ccv", "video.mkv", mode="full")`; `conversion.rebuild_ccv("video.mkv")` yields
+the bytes of the ccv file from the video.
+
 Images keep their size: for codecs other than `ffv1`, width and height should be even, otherwise the images are
 rescaled to the next even size (with a warning, and recorded in the metadata as `conversion.scale`).
 

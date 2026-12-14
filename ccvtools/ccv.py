@@ -95,9 +95,9 @@ def truncate(ccv_file, idx_range, ccv_out_file=None):
 
 
 def convert(ccv_file, video_file, idx_range, fps=25, codec="libx264", quality=10, min_contrast=0, max_contrast=None,
-            out_type=np.uint8, resize=None, macro_block_size=None):
+            out_type=np.uint8, resize=None, macro_block_size=None, verify=False):
     """ Legacy entry point, see ccvtools.conversion.convert """
     from ccvtools import conversion
-    conversion.convert(ccv_file, video_file, idx_range, fps=fps, codec=codec, quality=quality,
-                       min_contrast=min_contrast, max_contrast=max_contrast, out_type=out_type, resize=resize,
-                       macro_block_size=macro_block_size)
+    return conversion.convert(ccv_file, video_file, idx_range, fps=fps, codec=codec, quality=quality,
+                              min_contrast=min_contrast, max_contrast=max_contrast, out_type=out_type,
+                              resize=resize, macro_block_size=macro_block_size, verify=verify)

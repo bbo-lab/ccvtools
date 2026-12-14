@@ -206,6 +206,106 @@ def test_metadata_from_tags():
         assert conversion.metadata_from_tags({"CCV_METADATA": "no json"}) is None
 
 
+def read_bytes(path):
+    with open(path, "rb") as file:
+        return file.read()
+
+
+@pytest.mark.parametrize("fps", [25, 227.7385561375541])
+def test_verify_regenerate(ccv_file, tmp_path, fps):
+    """ The ccv file that is written from the video alone is the original, byte by byte """
+    import hashlib
+    path, _ = ccv_file
+    video_file = str(tmp_path / "video.mkv")
+    result = conversion.convert(path, video_file, codec="ffv1", fps=fps, progress=False, verify="regenerate")
+    assert result["identical"] and result["header_identical"]
+    assert result["frames_checked"] == N_FRAMES
+    assert result["regenerated_file"] == str(tmp_path / "video.regenerated.ccv")
+    assert read_bytes(result["regenerated_file"]) == read_bytes(path)
+    assert result["md5"] == hashlib.md5(read_bytes(path)).hexdigest()
+
+
+def test_verify_full_and_quick(ccv_file, tmp_path, monkeypatch):
+    path, _ = ccv_file
+    video_file = str(tmp_path / "video.mkv")
+    result = conversion.convert(path, video_file, codec="ffv1", progress=False, verify="full")
+    assert result["identical"] and result["frames_checked"] == N_FRAMES and "md5" in result
+    assert not (tmp_path / "video.regenerated.ccv").exists()
+
+    monkeypatch.setattr(conversion, "QUICK_FRAMES", 5)
+    result = conversion.verify_conversion(path, video_file, mode="quick", progress=False)
+    assert result["identical"] and result["frames_checked"] == 5 and "md5" not in result
+    assert conversion.convert(path, video_file, codec="ffv1", progress=False) is None  # No check by default
+
+
+def test_verify_part_of_the_frames(ccv_file, tmp_path):
+    path, _ = ccv_file
+    video_file = str(tmp_path / "video.mkv")
+    idx_range = [5, 6, 7, 2, 10]
+    result = conversion.convert(path, video_file, idx_range, codec="ffv1", progress=False, verify="full")
+    assert result["identical"] and result["frames_checked"] == len(idx_range) and "md5" not in result
+    with pytest.raises(ValueError, match="all frames"):
+        conversion.verify_conversion(path, video_file, mode="regenerate", progress=False)
+    with pytest.raises(ValueError, match="all frames"):
+        conversion.convert(path, video_file, idx_range, codec="ffv1", progress=False, verify="regenerate")
+
+
+def test_verify_finds_differences(ccv_file, tmp_path):
+    path, _ = ccv_file
+    video_file = str(tmp_path / "video.mkv")
+    conversion.convert(path, video_file, codec="ffv1", progress=False)
+    frame_bytes = WIDTH * HEIGHT + FRAME_FIELDS.size + len(EXTRA)
+    header_size = len(read_bytes(path)) - N_FRAMES * frame_bytes
+
+    def changed_copy(name, position):
+        data = bytearray(read_bytes(path))
+        data[position] ^= 1
+        changed = tmp_path / name
+        changed.write_bytes(data)
+        return str(changed)
+
+    # One pixel of frame 7, one byte of the per-frame fields of frame 9, one byte of the header
+    with pytest.raises(conversion.VerificationError, match="first in frame 7") as error:
+        conversion.verify_conversion(changed_copy("pixel.ccv", header_size + 7 * frame_bytes + 100), video_file,
+                                     progress=False)
+    assert error.value.result["different_images"] == 1 and error.value.result["different_fields"] == 0
+    with pytest.raises(conversion.VerificationError, match="first in frame 9") as error:
+        conversion.verify_conversion(changed_copy("fields.ccv", header_size + 10 * frame_bytes - 3), video_file,
+                                     progress=False)
+    assert error.value.result["different_images"] == 0 and error.value.result["different_fields"] == 1
+    with pytest.raises(conversion.VerificationError, match="header differs"):
+        conversion.verify_conversion(changed_copy("header.ccv", header_size - 1), video_file, progress=False)
+
+
+def test_verify_fails_for_lossy_codec(ccv_file, tmp_path):
+    path, _ = ccv_file
+    video_file = str(tmp_path / "video.mkv")
+    with pytest.warns(UserWarning, match="lossless"), pytest.raises(conversion.VerificationError):
+        conversion.convert(path, video_file, codec="libx264", progress=False, verify="full")
+
+
+def test_verify_is_refused_for_changed_images(ccv_file, tmp_path):
+    path, _ = ccv_file
+    video_file = str(tmp_path / "video.mkv")
+    with pytest.raises(ValueError, match="resized"):
+        conversion.convert(path, video_file, codec="ffv1", resize=2, progress=False, verify="quick")
+    with pytest.raises(ValueError, match="contrast"):
+        conversion.convert(path, video_file, codec="ffv1", max_contrast=100, progress=False, verify="quick")
+    with pytest.raises(ValueError, match="verify has to be"):
+        conversion.convert(path, video_file, codec="ffv1", progress=False, verify="everything")
+    assert not (tmp_path / "video.mkv").exists()  # Refused before the conversion
+
+
+def test_command_line_verify(ccv_file, monkeypatch, capsys):
+    from ccvtools.__main__ import main
+    path, _ = ccv_file
+    monkeypatch.setattr(sys, "argv", ["ccvtools", path, "-a", "convert", "--codec", "ffv1", "--verify",
+                                      "regenerate"])
+    main()
+    assert "Verified (regenerate)" in capsys.readouterr().out
+    assert read_bytes(path + ".regenerated.ccv") == read_bytes(path)
+
+
 def test_command_line(ccv_file, tmp_path, monkeypatch):
     from ccvtools.__main__ import main
     path, expected = ccv_file

@@ -15,6 +15,11 @@ def main():
     parser.add_argument('--quality', required=False, default=[10], nargs=1, type=int)
     parser.add_argument('--idxrange', required=False, nargs=2, type=int, help="Index range. Attention! Python indexing!")
     parser.add_argument('--maxcontrast', required=False, type=int, help="Maximum brightness", default=None)
+    parser.add_argument('--verify', required=False, choices=("quick", "full", "regenerate"), default=None,
+                        help="Check after the conversion that the video reproduces the ccv file bit-identically "
+                             "(lossless conversions only, e.g. --codec ffv1). quick: header and first 500 frames; "
+                             "full: all frames; regenerate: all frames, and the ccv file rebuilt from the video is "
+                             "written next to the video (.regenerated.ccv)")
 
     args = parser.parse_args()
     
@@ -40,6 +45,6 @@ def main():
         if not video_file[-4:]=='.mp4' and not video_file[-4:]=='.mkv': video_file = video_file + '.mkv'
         print(video_file)
         ccv.convert(args.CCV_FILE, video_file, idx_range, fps=args.fps[0], codec=args.codec[0], quality=args.quality[0],
-                    min_contrast=0, max_contrast=args.maxcontrast)
+                    min_contrast=0, max_contrast=args.maxcontrast, verify=args.verify or False)
 if __name__ == "__main__":
     main()

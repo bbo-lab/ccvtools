@@ -242,15 +242,190 @@ def _write_mp4_metadata(video_file, metadata_json, frames_csv):
     media_file.save()
 
 
+VERIFY_MODES = ("quick", "full", "regenerate")
+QUICK_FRAMES = 500
+
+
+class VerificationError(Exception):
+    """ A ccv file is not reproduced bit-identically by the video that it was converted to """
+
+
+def _lossless(header, conversion_parameters):
+    """ None if the frames of a conversion can be the unchanged images of the ccv file, else the reason why not """
+    if header["packed"] or header["bits_per_pixel"] != 8:
+        return "the ccv file has more than 8 bit per pixel, which the conversion reduces to 8 bit"
+    c = conversion_parameters
+    if list(c["size"]) != [header["width"], header["height"]]:
+        return f"the frames were resized to {c['size']}"
+    if c["min_contrast"] != 0 or c["max_contrast"] != 255 or c["out_type"] != "uint8":
+        return "the contrast was changed"
+    return None
+
+
+def _header_bytes(header):
+    """ The header of a ccv file from the header dict of the metadata """
+    from ccvtools.rawio.ccv_header import CamCommandoHeader
+    fields = dict(header)
+    for key in ("camera_type", "image_type"):
+        fields[key] = dict(length=len(header[key]), data=header[key].encode("ascii"))
+    return CamCommandoHeader.build(fields)
+
+
+def rebuild_ccv(video_file, n_frames=None):
+    """ Yields the bytes of a ccv file, rebuilt from nothing but the video that ccvtools converted it to: first the
+    header, then frame by frame the image followed by the per-frame fields, in the order of the frames of the video.
+
+    For a video with all frames of the ccv file, the pieces together are the complete ccv file. n_frames ends after
+    this number of frames. Raises ValueError if the video cannot hold the unchanged images.
+    """
+    video_file = str(video_file)
+    metadata = read_metadata(video_file)
+    if metadata is None or "conversion" not in metadata:
+        raise ValueError(f"{video_file} holds no metadata of a conversion from a ccv file")
+    header = metadata["header"]
+    reason = _lossless(header, metadata["conversion"])
+    if reason is not None:
+        raise ValueError(f"The ccv file cannot be rebuilt from {video_file}: {reason}")
+    table = read_frame_metadata(video_file)
+    if table is None:
+        raise ValueError(f"{video_file} holds no per-frame metadata")
+    width, height = header["width"], header["height"]
+    fields_bytes = header["frame_bytes_on_disk"] - width * height
+
+    yield _header_bytes(header)
+
+    frames = imageio_ffmpeg.read_frames(video_file, pix_fmt="gray", bits_per_pixel=8)
+    try:
+        video_size = tuple(next(frames)["size"])
+        if video_size != (width, height):
+            raise ValueError(f"Frames of {video_file} are {video_size}, those of the ccv file {(width, height)}")
+        for i, image in enumerate(frames):
+            if n_frames is not None and i >= n_frames:
+                break
+            if i >= len(table):
+                raise ValueError(f"{video_file} has more frames than its per-frame table ({len(table)})")
+            row = table[i]
+            fields = FRAME_FIELDS.pack(int(row["index"]), float(row["timestamp_computer"]),
+                                       int(row["timestamp_cam"])) + bytes.fromhex(str(row["extra"]))
+            if len(fields) != fields_bytes:
+                raise ValueError(f"The per-frame fields of the ccv file have {fields_bytes} bytes, of which the "
+                                 f"video holds {len(fields)}")
+            yield bytes(image) + fields
+    finally:
+        frames.close()
+
+
+def verify_conversion(ccv_file, video_file, mode="full", progress=True):
+    """ Checks that a video reproduces the ccv file that it was converted from bit-identically.
+
+    The ccv file is rebuilt from the video alone (see rebuild_ccv) and compared with ccv_file byte by byte: the
+    header, and for each frame the image and the per-frame fields.
+
+    mode:
+      "quick"       header and the first 500 frames
+      "full"        header and all frames of the video
+      "regenerate"  as "full", for videos with all frames of the ccv file. The rebuilt ccv file is written next to
+                    the video (NAME.regenerated.ccv) for an independent comparison with the original, e.g. by
+                    checksum. It is written from the video only and also if differences are found.
+
+    Returns a dict with the result. Raises VerificationError if the ccv file is not reproduced, and ValueError if
+    the conversion cannot have been lossless (more than 8 bit, resize, contrast).
+    """
+    import hashlib
+    if mode not in VERIFY_MODES:
+        raise ValueError(f"verify mode has to be one of {VERIFY_MODES}, not {mode!r}")
+    ccv_file, video_file = str(ccv_file), str(video_file)
+    metadata = read_metadata(video_file)
+    if metadata is None or "conversion" not in metadata:
+        raise ValueError(f"{video_file} holds no metadata of a conversion from a ccv file")
+    header = metadata["header"]
+    table = read_frame_metadata(video_file)
+    header_size, frame_bytes = header["header_size"], header["frame_bytes_on_disk"]
+    pixel_bytes = header["width"] * header["height"]
+    complete = table is not None and np.array_equal(table["source_frame"], np.arange(header["frame_count"]))
+    if mode == "regenerate" and not complete:
+        raise ValueError(f"{video_file} does not hold all frames of the ccv file in their order, the ccv file "
+                         f"cannot be regenerated from it")
+
+    n_expected = 0 if table is None else len(table)
+    n_check = min(QUICK_FRAMES, n_expected) if mode == "quick" else n_expected
+    result = {"mode": mode, "header_identical": False, "frames_checked": 0, "frames_expected": n_check,
+              "different_images": 0, "different_fields": 0, "first_different_frame": None}
+    md5 = hashlib.md5() if mode != "quick" and complete else None
+    regenerated_file = os.path.splitext(video_file)[0] + ".regenerated.ccv" if mode == "regenerate" else None
+    regenerated = open(regenerated_file, "wb") if regenerated_file else None
+
+    pieces = rebuild_ccv(video_file, n_frames=n_check)
+    if progress:
+        from tqdm import tqdm
+        pieces = tqdm(pieces, total=n_check + 1, desc="Verifying")
+    try:
+        # Large buffer: frames are read in sequence, and one read per frame is slow on network file systems
+        with open(ccv_file, "rb", buffering=64 * 2 ** 20) as original:
+            position = 0
+            for i, piece in enumerate(pieces, start=-1):  # Piece -1 is the header
+                if md5 is not None:
+                    md5.update(piece)
+                if regenerated is not None:
+                    regenerated.write(piece)
+                if i == -1:
+                    result["header_identical"] = original.read(header_size) == piece
+                    position = header_size
+                    continue
+                wanted = header_size + frame_bytes * int(table["source_frame"][i])
+                if wanted != position:
+                    original.seek(wanted)
+                record = original.read(frame_bytes)
+                position = wanted + frame_bytes
+                image_identical = record[:pixel_bytes] == piece[:pixel_bytes]
+                fields_identical = record[pixel_bytes:] == piece[pixel_bytes:]
+                result["different_images"] += not image_identical
+                result["different_fields"] += not fields_identical
+                if not (image_identical and fields_identical) and result["first_different_frame"] is None:
+                    result["first_different_frame"] = i
+                result["frames_checked"] = i + 1
+    finally:
+        if regenerated is not None:
+            regenerated.close()
+        if hasattr(pieces, "close"):
+            pieces.close()
+
+    if md5 is not None and result["frames_checked"] == n_expected:
+        result["md5"] = md5.hexdigest()  # of the complete rebuilt ccv file
+    if regenerated_file:
+        result["regenerated_file"] = regenerated_file
+    result["identical"] = bool(result["header_identical"] and result["frames_checked"] == n_check
+                               and result["different_images"] == 0 and result["different_fields"] == 0)
+    if not result["identical"]:
+        problems = []
+        if not result["header_identical"]:
+            problems.append("the header differs")
+        if result["frames_checked"] != n_check:
+            problems.append(f"the video has {result['frames_checked']} frames instead of {n_check}")
+        if result["different_images"] or result["different_fields"]:
+            problems.append(f"{result['different_images']} images and {result['different_fields']} sets of per-frame "
+                            f"fields differ, first in frame {result['first_different_frame']}")
+        error = VerificationError(f"{video_file} does not reproduce {ccv_file}: " + "; ".join(problems))
+        error.result = result
+        raise error
+    return result
+
+
 def convert(ccv_file, video_file, idx_range=None, fps=25, codec="libx264", quality=10, min_contrast=0,
-            max_contrast=None, out_type=np.uint8, resize=None, macro_block_size=None, progress=True):
+            max_contrast=None, out_type=np.uint8, resize=None, macro_block_size=None, progress=True, verify=False):
     """ Converts a ccv file into a video file that holds the metadata of the ccv file (see module documentation).
 
     The ccv file is preserved completely if the frames are stored without loss and without change: codec ffv1 in a
     Matroska file, 8 bit images, and default values for contrast and resize.
+
+    verify: False (default), or "quick", "full" or "regenerate" to check after the conversion that the video
+    reproduces the ccv file bit-identically (see verify_conversion; raises VerificationError if it does not).
+    Returns the result of the check, None without one.
     """
     from ccvtools import __version__
     ccv_file, video_file = str(ccv_file), str(video_file)
+    if verify and verify not in VERIFY_MODES:
+        raise ValueError(f"verify has to be False or one of {VERIFY_MODES}, not {verify!r}")
 
     reader = imageio.get_reader(ccv_file)
     header = reader.header
@@ -302,13 +477,23 @@ def convert(ccv_file, video_file, idx_range=None, fps=25, codec="libx264", quali
     if isinstance(idx_range, range):
         metadata["conversion"]["frame_range"] = [idx_range.start, idx_range.stop, idx_range.step]
 
+    if max_contrast is None:  # The largest value of the images, as in the frame loop below
+        metadata["conversion"]["max_contrast"] = int(np.iinfo(np.uint16 if header.packed else np.uint8).max)
+
+    if verify:
+        # Before the conversion, which may take hours
+        reason = _lossless(metadata["header"], metadata["conversion"])
+        if reason is not None:
+            raise ValueError(f"verify={verify!r} is not possible: {reason}")
+        if verify == "regenerate" and list(idx_range) != list(range(header.frame_count)):
+            raise ValueError("verify='regenerate' needs a conversion of all frames in their order")
+        if codec != "ffv1":
+            warnings.warn(f"verify={verify!r} with codec {codec}: the check fails unless the codec is lossless")
+
     is_mp4 = _is_mp4(video_file)
     with tempfile.TemporaryDirectory() as tmp_dir:
         output_params = []
         if not is_mp4:
-            if max_contrast is None:  # Known only with the first frame, as in the frame loop below
-                metadata["conversion"]["max_contrast"] = int(
-                    np.iinfo(np.uint16 if header.packed else np.uint8).max)
             attachment = os.path.join(tmp_dir, FRAMES_ATTACHMENT)
             with open(attachment, "w", encoding="utf-8", newline="") as file:
                 file.write(frames_csv)
@@ -356,3 +541,10 @@ def convert(ccv_file, video_file, idx_range=None, fps=25, codec="libx264", quali
 
     if is_mp4:
         _write_mp4_metadata(video_file, json.dumps(metadata), frames_csv)
+
+    if verify:
+        result = verify_conversion(ccv_file, video_file, mode=verify, progress=progress)
+        print(f"Verified ({verify}): header and {result['frames_checked']} frames of {video_file} are identical "
+              f"to {ccv_file}" + (f", md5 of the rebuilt ccv file {result['md5']}" if "md5" in result else ""))
+        return result
+    return None
