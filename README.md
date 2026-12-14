@@ -18,10 +18,69 @@ to add ccv support to imageio.
 ```python -m ccvtools -a convert --quality [quality between 1 and 10, suggestion 7] --fps [your frame rate] [ccv_file]```
 
 The result will be in the same location with additional extension .mkv.
-Alternatively, specify an output file with `-o [output file]`.
+Alternatively, specify an output file with `-o [output file]` (`.mkv` or `.mp4`).
 
 Specify a frame idx range with `--idxrange [startidx] [endidx]`.
 Note that these are python slice indices, so first frame is 0, and `--idxrange 10 20` would be equivalent to MATLABs 11:20 (sic!).
+
+The default codec is `libx264`, which is lossy. Use `--codec ffv1` for a lossless video.
+
+`--fps` is the frame rate of the video file (default 25). It is not taken from the ccv file, as ccv files of
+externally triggered recordings do not hold a meaningful frame rate.
+
+### Conversion to standard video files
+```
+from ccvtools import conversion
+conversion.convert("video.ccv", "video.mkv", codec="ffv1")
+```
+converts a ccv file, or the frames given as `idx_range`, into a video file. `ccvtools.ccv.convert` is the same
+function under its previous name.
+
+The video keeps the metadata of the ccv file:
+
+- **Global metadata**: the complete ccv header, including the offset of the recorded field on the sensor
+  (`header.sensor.offset`), and the parameters of the conversion. It is stored as JSON in the tag `CCV_METADATA`.
+- **Per-frame metadata**: a CSV table with one row per frame of the video and the columns
+  - `source_frame`: position of the frame in the ccv file (starts at 0),
+  - `index`: frame number that was stored with the frame,
+  - `timestamp_computer`: time of the computer,
+  - `timestamp_cam`: time of the camera,
+  - `extra`: bytes that follow these fields in the ccv file, as hex digits.
+
+**Matroska (`.mkv`) is the preferred container.** There, the global metadata is a regular tag and the table is the
+attachment `ccv_frames.csv`. Both can be read with standard tools, e.g.
+```
+ffprobe -show_entries format_tags=CCV_METADATA video.mkv
+ffmpeg -dump_attachment:t:0 ccv_frames.csv -i video.mkv
+```
+(the second command writes the file and then complains that no output file was specified).
+
+MP4 is supported, but not recommended: both are stored as freeform atoms, the table gzip-compressed and
+base64-encoded, and other tools may drop them when they rewrite the file.
+
+Read the metadata of a converted video (or of a ccv file) with
+```
+metadata = conversion.read_metadata("video.mkv")      # dict, None if the video holds no ccv metadata
+offset = metadata["header"]["sensor"]["offset"]
+frames = conversion.read_frame_metadata("video.mkv")  # numpy structured array, one row per frame
+frames["timestamp_cam"]
+```
+[svidreader](https://github.com/bbo-lab/videoreader) returns the sensor data of converted videos in
+`get_meta_data()["sensor"]`, as for ccv files.
+
+A video holds the complete information of the ccv file if the images are stored without loss and unchanged:
+codec `ffv1` in a Matroska file, a ccv file with 8 bit per pixel, all frames, and the default values for contrast
+and resize. Images with 10 bit per pixel are scaled from the range `min_contrast` ... `max_contrast` to 8 bit;
+give `max_contrast=1023` (`--maxcontrast 1023`) to use their full range.
+
+Images keep their size: for codecs other than `ffv1`, width and height should be even, otherwise the images are
+rescaled to the next even size (with a warning, and recorded in the metadata as `conversion.scale`).
+
+## Tests
+```
+pip install pytest
+python -m pytest
+```
 
 ## License
 

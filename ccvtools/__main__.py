@@ -36,7 +36,8 @@ def main():
         else:
             video_file = args.outfile[0]
 
-        if not video_file[-4:]=='.mp4' and not video_file[-4:]=='.mkv': video_file = video_file + '.mp4'
+        # Matroska is the preferred container, see ccvtools.conversion
+        if not video_file[-4:]=='.mp4' and not video_file[-4:]=='.mkv': video_file = video_file + '.mkv'
         print(video_file)
         ccv.convert(args.CCV_FILE, video_file, idx_range, fps=args.fps[0], codec=args.codec[0], quality=args.quality[0],
                     min_contrast=0, max_contrast=args.maxcontrast)

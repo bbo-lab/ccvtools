@@ -24,11 +24,19 @@ dependencies = [
     "imageio-ffmpeg",
     "mutagen",
     "numpy",
+    "pillow",
     "pyjson",
+    "tqdm",
 ]
+
+[project.optional-dependencies]
+test = ["pytest"]
 
 [project.urls]
 Homepage = "https://github.com/bbo-lab/ccvtools"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [tool.hatch.version]
 path = "ccvtools/__init__.py"

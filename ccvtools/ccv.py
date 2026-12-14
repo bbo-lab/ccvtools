@@ -6,11 +6,6 @@ import imageio
 from ccvtools import rawio  # noqa
 import random
 import string
-import mutagen
-import json
-from tqdm import tqdm
-from PIL import Image
-import warnings
 
 
 def fill(full_times_file, ccv_file, ccv_times_file):
@@ -101,89 +96,8 @@ def truncate(ccv_file, idx_range, ccv_out_file=None):
 
 def convert(ccv_file, video_file, idx_range, fps=25, codec="libx264", quality=10, min_contrast=0, max_contrast=None,
             out_type=np.uint8, resize=None, macro_block_size=None):
-    print(ccv_file)
-    print(video_file)
-    reader = imageio.get_reader(ccv_file)
-    meta_data = reader.get_meta_data()
-    if meta_data['image_type'] == b'Mono8':
-        pixelformat = "gray"
-    else:
-        pixelformat = None
-        warnings.warn(f"Pixelformat not defined for {meta_data['image_type']}")
-
-    if macro_block_size is None:
-        if codec=="ffv1":
-            macro_block_size=1
-        else:
-            macro_block_size=16
-
-    writer = imageio.get_writer(video_file, fps=fps, codec=codec, quality=quality,
-                                pixelformat="gray",
-                                macro_block_size=macro_block_size)
-
-    if idx_range is None:
-        idx_range = range(reader.header.frame_count)
-
-    prev_fr_idx = None
-    indices = np.zeros(shape=len(idx_range), dtype=np.int64)
-    timestamps = np.zeros(shape=len(idx_range), dtype=np.float64)
-    for (i, fr_idx) in enumerate(tqdm(idx_range)):
-        # Set point in case iterator is not consecutive
-        if prev_fr_idx is None or not fr_idx - prev_fr_idx == 1:
-            im = reader.get_data(fr_idx)
-        else:
-            im = reader.get_next_data()
-
-        if resize is not None:
-            if isinstance(resize, str):
-                resize = [int(s) for s in resize.split(",")]
-            elif isinstance(resize, int):
-                im_shape = np.asarray(im.shape)
-                im_shape[0:2] = im_shape[0:2]/resize
-                resize = im_shape
-
-            im = Image.fromarray(im).resize(resize)
-
-        meta = reader.get_meta_data(fr_idx)
-        indices[i] = meta["index"]
-        timestamps[i] = meta["timestamp"]
-
-        # Get max value of movie if not specified
-        if i == 0 and max_contrast is None:
-            max_contrast = np.iinfo(np.asarray(im).dtype).max
-
-        # Adjust contrast
-        np.clip(im, min_contrast, max_contrast, out=im)
-        im -= min_contrast
-        if np.iinfo(out_type).max != max_contrast - min_contrast:
-            im = np.uint64(im)
-            im = im * np.iinfo(out_type).max / (max_contrast - min_contrast)
-        writer.append_data(out_type(im))
-        prev_fr_idx = fr_idx
-
-    writer.close()
-
-    headerdict = dict(reader.header)
-    del headerdict['_io']
-    headerdict['camera_type'] = headerdict['camera_type'].data.decode("ascii")
-    headerdict['image_type'] = headerdict['image_type'].data.decode("ascii")
-    headerdict['sensor'] = {'offset': list(headerdict['sensor'].offset),
-                            'size': list(headerdict['sensor'].size),
-                            'clock': headerdict['sensor'].clock,
-                            'exposure': headerdict['sensor'].exposure,
-                            'gain': headerdict['sensor'].gain
-                            }
-    headerdict['indices'] = [int(val) for val in indices]
-    print(timestamps)
-    headerdict['timestamps'] = [float(val) for val in timestamps]
-    print(headerdict['timestamps'])
-
-    if len(headerdict['sensor']['offset']) == 1:
-        headerdict['sensor']['offset'].append(headerdict['sensor']['offset'][0])
-    if len(headerdict['sensor']['size']) == 1:
-        headerdict['sensor']['size'].append(headerdict['sensor']['size'][0])
-
-    with open(video_file, 'r+b') as file:
-        media_file = mutagen.File(file, easy=True)
-        media_file['description'] = json.dumps(headerdict)
-        media_file.save(file)
+    """ Legacy entry point, see ccvtools.conversion.convert """
+    from ccvtools import conversion
+    conversion.convert(ccv_file, video_file, idx_range, fps=fps, codec=codec, quality=quality,
+                       min_contrast=min_contrast, max_contrast=max_contrast, out_type=out_type, resize=resize,
+                       macro_block_size=macro_block_size)
